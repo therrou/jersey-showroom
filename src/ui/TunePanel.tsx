@@ -96,7 +96,7 @@ function Controls() {
       },
       { collapsed: true },
     ),
-    // the Rapier soft-body cloth (default solver; ?solver=xpbd uses the "grab & drop" stretch/bend knobs instead)
+    // only with ?solver=rapier; the default solver uses the "grab & drop" stretch/bend knobs
     'rapier cloth': folder(
       {
         substeps: { value: physics.rapierCloth.substeps, min: 2, max: 20, step: 1, onChange: set('rapierCloth', 'substeps') },
@@ -107,7 +107,7 @@ function Controls() {
         bendDamping: { value: physics.rapierCloth.bendDamping, min: 0, max: 3, label: 'bend damping', onChange: set('rapierCloth', 'bendDamping') },
         grabTime: { value: physics.rapierCloth.grabTime, min: 0.02, max: 0.3, step: 0.005, label: 'grab follow (s)', onChange: set('rapierCloth', 'grabTime') },
       },
-      { collapsed: false },
+      { collapsed: true },
     ),
   })
   return null

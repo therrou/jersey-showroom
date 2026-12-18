@@ -20,18 +20,19 @@ export type WorkerOut =
   | { type: 'frame'; positions: Float32Array; pose: Float32Array; ms: number }
   | { type: 'idle'; buffer: Float32Array }
 
-// Fixed timestep ("fix your timestep"): the solver always advances in 1/60 s steps,
+// Fixed timestep ("fix your timestep"): the solver always advances in equal steps,
 // whatever the display rate, and what's shown is interpolated between the last two
-// steps. On a 120 Hz display that halves the work and keeps the motion identical.
-const FIXED = 1 / 60
-const MAX_STEPS = 2 // per message; any further backlog is dropped (slow motion beats a spiral)
+// steps. XPBD runs 1/120 s steps with half the substeps each: the same work, but spread
+// evenly over a 120 Hz display's frames instead of a burst that overruns every second one.
+let fixed = 1 / 60
+const MAX_LAG = 1 / 30 // s per message; any further backlog is dropped (slow motion beats a spiral)
 
 /** What the worker needs from a solver: ClothSolver (custom XPBD) or RapierClothSolver. */
 type ClothSim = Pick<ClothSolver, 'n' | 'pos' | 'asleep' | 'yaw' | 'settle' | 'step' | 'restAt' | 'hangerPose'>
 
 let solver: ClothSim | null = null
 let acc = 0
-/** Smoothed solver time per step (ms), reported with each frame (?perf logs it). */
+/** Smoothed solver time per 1/60 s of cloth (ms), reported with each frame (?perf logs it). */
 let stepMs = 0
 let prevPos = new Float32Array(0)
 const prevPose = new Float32Array(8)
@@ -48,11 +49,15 @@ self.onmessage = async (e: MessageEvent<WorkerIn>) => {
     if (msg.solver === 'rapier') {
       // the main thread sends no step before the first frame, so nothing arrives meanwhile
       await initRapier()
+      fixed = 1 / 60
       solver = new RapierClothSolver(msg.init, msg.cfg)
-    } else solver = new ClothSolver(msg.init)
+    } else {
+      fixed = 1 / 120
+      solver = new ClothSolver({ ...msg.init, substeps: msg.init.substeps / 2 })
+    }
     // optional pre-settle at the spawn pose (the modal starts from the rest drape: 0 steps)
     const still = { x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, r: 1, on: false }
-    solver.settle(msg.settleSteps, { dt: FIXED, cfg: msg.cfg, target: msg.init.start, wind: still, grab: null })
+    solver.settle(msg.settleSteps, { dt: fixed, cfg: msg.cfg, target: msg.init.start, wind: still, grab: null })
     prevPos = new Float32Array(solver.pos)
     restBuf = new Float32Array(solver.n * 3)
     pose(solver, prevPose)
@@ -66,15 +71,15 @@ self.onmessage = async (e: MessageEvent<WorkerIn>) => {
   const s = solver
   acc += Math.min(msg.input.dt, 0.1)
   let steps = 0
-  while (acc >= FIXED && steps < MAX_STEPS) {
+  while (acc >= fixed && steps * fixed < MAX_LAG - 1e-6) {
     prevPos.set(s.pos)
     pose(s, prevPose)
     const t0 = performance.now()
-    if (s.step({ ...msg.input, dt: FIXED })) stepMs += (performance.now() - t0 - stepMs) * 0.1
-    acc -= FIXED
+    if (s.step({ ...msg.input, dt: fixed })) stepMs += ((performance.now() - t0) / (fixed * 60) - stepMs) * 0.1
+    acc -= fixed
     steps++
   }
-  if (acc >= FIXED) acc %= FIXED
+  if (acc >= fixed) acc %= fixed
   const blend = msg.input.target.rest ?? 0
   if (s.asleep) {
     // nothing moves: show the resting pose once, then stay quiet
@@ -83,7 +88,7 @@ self.onmessage = async (e: MessageEvent<WorkerIn>) => {
     pose(s, prevPose)
     shownAsleep = true
   } else shownAsleep = false
-  post(msg.buffer.length === s.n * 3 ? msg.buffer : new Float32Array(s.n * 3), acc / FIXED, msg.input.target)
+  post(msg.buffer.length === s.n * 3 ? msg.buffer : new Float32Array(s.n * 3), acc / fixed, msg.input.target)
 }
 
 function pose(s: ClothSim, out: Float32Array) {

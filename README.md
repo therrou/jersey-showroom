@@ -32,15 +32,17 @@ defaults live in `src/config/physics.ts`.
   raycasting slivers, so it never flickers (`src/scene/RackHover.tsx`).
 
 **Modal (real cloth, Web Worker)**
-- XPBD cloth, "small steps" (10 substeps × 1 pass desktop, 8 on phones) at a fixed 60 Hz,
+- XPBD cloth, "small steps" (5 substeps × 1 pass desktop, 4 on phones) at a fixed 120 Hz,
   interpolated for display; it sleeps once still (no solver or skinning work) and wakes on a
   grab, the pointer wind or a move. Stretch stiff in
-  tension / soft in compression (resting on the flat pattern), signed dihedral bending
-  resting near flat (seams keep their crease), spatial-hash self-collision, long-range
+  tension / soft in compression (resting on the flat pattern), quadratic bending
+  resting near flat (seams keep their crease), spatial-hash self-collision, sleeves kept
+  outside the body by particle-triangle contact, long-range
   attachments to the pins, deformation-only damping, per-triangle aerodynamic drag. The
   hanger is a rigid body on a ball-joint hook (pins shape-matched about the hook each
   substep), so the swing comes from the cloth's mass; the pivot glide and the yaw are
-  scripted (`src/cloth/ClothSolver.ts`).
+  scripted (`src/cloth/ClothSolver.ts`). `?solver=rapier` runs the cloth on Rapier's soft
+  bodies instead, without self-collision (`src/cloth/RapierClothSolver.ts`).
 - Grab-and-pull a soft patch of fabric; drag the background (or "View back" / `F`) to turn it.
   Pointer movement near the jersey stirs a local wind field.
 

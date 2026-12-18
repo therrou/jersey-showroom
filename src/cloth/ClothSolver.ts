@@ -7,11 +7,14 @@
 // Material model (the standard XPBD cloth recipe):
 //   - stretch: every edge, stiff in tension, soft in compression so the knit buckles into
 //     fresh folds instead of staying a smooth sheet (Choi & Ko 2002)
-//   - bending: signed dihedral angle across every interior edge (Bridson et al. 2003),
-//     resting near flat (seams keep their crease): folds come from gravity and motion,
-//     not from a stored shape
+//   - bending: quadratic (Bergou et al. 2006) across every interior edge: a fixed linear
+//     combination of the quad's 4 points has length 2·sin(θ/2), so no trigonometry per
+//     step. Rests near flat (seams keep their crease): folds come from gravity and
+//     motion, not from a stored shape
 //   - self-collision: particle-particle with a spatial hash (Müller, Ten Minute Physics
-//     #15); it keeps the tube open and the sleeves in front of the body
+//     #15); it keeps the tube open
+//   - sleeves against the body: particle-triangle, so fabric can't slip between particles. A
+//     sleeve always belongs outside the body, so one that got in is pushed back out
 //   - long-range attachments: each particle may not drift further from its nearest pin
 //     than the geodesic distance (Kim, Chentanez & Müller 2012), so soft fabric can't sag
 //   - damping removes only deformation, never rigid motion (Müller et al. 2007, §3.5)
@@ -27,6 +30,8 @@ export interface ClothInit {
   triangles: Uint32Array // particle-index triangles (bending, aero drag)
   /** Flat-pattern xy per particle, if known: stretch rests on the uncompressed fabric. */
   pattern?: Float32Array
+  /** Signed sleeve weight per particle (sleeves.ts): + / − = the +x / −x sleeve, 0 = body. */
+  sleeve?: Float32Array
   draped: boolean // rest positions are already the hanging drape (GLB): keep them as is
   drop: number // pivot → collar
   seed: number // per-jersey drape variation
@@ -85,7 +90,8 @@ export interface ClothInput {
   cfg: ClothConfig
   target: ClothTarget
   wind: { x: number; y: number; z: number; vx: number; vy: number; vz: number; r: number; on: boolean }
-  grab: { id: number; x: number; y: number; z: number } | null
+  /** Grabbed particle, where the hand holds it, and the unit vector toward the viewer. */
+  grab: { id: number; x: number; y: number; z: number; nx: number; ny: number; nz: number } | null
 }
 
 const GRAVITY = -9.81
@@ -108,10 +114,24 @@ const LRA_SLACK = 1.03
 /** Pattern lengths further than this from the drape's are treated as bad data. */
 const PATTERN_MAX_RATIO = 1.25
 const COLLISION_FRICTION = 0.1
-/** Air drag is an impulse, so it can be lumped: applied every 3rd substep over 3h.
+/** Sleeve contacts look this far (× mean edge) for the body, and ignore fabric closer than
+ *  this on the pattern (m): the opposite wall of the same tube. */
+const SLEEVE_REACH = 1.5
+const SAME_TUBE = 0.1
+/** They're found again every this many substeps: a quick sleeve crosses several triangles
+ *  per frame. */
+const SLEEVE_EVERY = 5
+/** The hand follows the pointer at most this fast (m/s): quicker, and it would jump a sleeve
+ *  past the body between two steps. */
+const HAND_SPEED = 1.5
+/** Radius of the hand holding a sleeve in front of the body (m). */
+const HAND_RADIUS = 0.05
+/** Fabric that already overlaps separates this fast (m/s): all at once would yank it. */
+const SEPARATE_SPEED = 0.3
+/** Air drag is an impulse, so it can be lumped: applied every 5th substep over 5h.
  *  (Position constraints can't: velocity comes from the position change over one
  *  substep, so a correction sized for several would be counted as more velocity.) */
-const AERO_EVERY = 3
+const AERO_EVERY = 5
 /** Dry (Coulomb) friction at the hook (m/s² on the pins): unlike viscous friction it
  *  brings the swing to a stop in finite time. */
 const HOOK_COULOMB = 1.5
@@ -139,8 +159,8 @@ function drapeRest(flat: Float32Array, seed: number): Float32Array {
   return out
 }
 
-/** Signed dihedral angle of quad (c, d | edge a→b) and, optionally, its gradient. */
-function dihedral(p: Float32Array, c: number, d: number, a: number, b: number, grad?: Float64Array): number {
+/** Unsigned dihedral angle of quad (c, d | edge a→b), 0 = flat. */
+function dihedral(p: Float32Array, c: number, d: number, a: number, b: number): number {
   const ax = p[a], ay = p[a + 1], az = p[a + 2]
   const ex = p[b] - ax, ey = p[b + 1] - ay, ez = p[b + 2] - az
   const cx = p[c] - ax, cy = p[c + 1] - ay, cz = p[c + 2] - az
@@ -148,36 +168,17 @@ function dihedral(p: Float32Array, c: number, d: number, a: number, b: number, g
   // n1 = e × (c − a), n2 = (d − a) × e
   const n1x = ey * cz - ez * cy, n1y = ez * cx - ex * cz, n1z = ex * cy - ey * cx
   const n2x = dy * ez - dz * ey, n2y = dz * ex - dx * ez, n2z = dx * ey - dy * ex
-  const l1 = n1x * n1x + n1y * n1y + n1z * n1z
-  const l2 = n2x * n2x + n2y * n2y + n2z * n2z
-  const le = Math.sqrt(ex * ex + ey * ey + ez * ez)
-  if (l1 < 1e-20 || l2 < 1e-20 || le < 1e-10) return NaN
-  const cosT = n1x * n2x + n1y * n2y + n1z * n2z
-  const kx = n1y * n2z - n1z * n2y, ky = n1z * n2x - n1x * n2z, kz = n1x * n2y - n1y * n2x
-  const sinT = (kx * ex + ky * ey + kz * ez) / le
-  const theta = Math.atan2(sinT, cosT)
-  if (grad) {
-    const m1 = 1 / l1, m2 = 1 / l2
-    const ux = ex / le, uy = ey / le, uz = ez / le
-    // projections onto the edge of (c − b), (d − b), (c − a), (d − a)
-    const cA = cx * ux + cy * uy + cz * uz
-    const dA = dx * ux + dy * uy + dz * uz
-    const cB = cA - le
-    const dB = dA - le
-    // ∇θ (signs verified against finite differences)
-    grad[0] = -le * m1 * n1x; grad[1] = -le * m1 * n1y; grad[2] = -le * m1 * n1z
-    grad[3] = -le * m2 * n2x; grad[4] = -le * m2 * n2y; grad[5] = -le * m2 * n2z
-    grad[6] = -(cB * m1 * n1x + dB * m2 * n2x)
-    grad[7] = -(cB * m1 * n1y + dB * m2 * n2y)
-    grad[8] = -(cB * m1 * n1z + dB * m2 * n2z)
-    grad[9] = cA * m1 * n1x + dA * m2 * n2x
-    grad[10] = cA * m1 * n1y + dA * m2 * n2y
-    grad[11] = cA * m1 * n1z + dA * m2 * n2z
-  }
-  return theta
+  const sinT = Math.hypot(n1y * n2z - n1z * n2y, n1z * n2x - n1x * n2z, n1x * n2y - n1y * n2x)
+  return Math.atan2(sinT, n1x * n2x + n1y * n2y + n1z * n2z)
 }
 
-const wrapAngle = (a: number) => (a > Math.PI ? a - 2 * Math.PI : a < -Math.PI ? a + 2 * Math.PI : a)
+/** Cotangent of the angle at `o` between o→u and o→v. */
+function cot(p: Float32Array, o: number, u: number, v: number): number {
+  const ax = p[u] - p[o], ay = p[u + 1] - p[o + 1], az = p[u + 2] - p[o + 2]
+  const bx = p[v] - p[o], by = p[v + 1] - p[o + 1], bz = p[v + 2] - p[o + 2]
+  const cross = Math.hypot(ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx)
+  return (ax * bx + ay * by + az * bz) / Math.max(cross, 1e-9)
+}
 
 /** Quaternion product a·b, [x, y, z, w]. */
 function qmul(a: ArrayLike<number>, b: ArrayLike<number>, out: number[]) {
@@ -276,6 +277,15 @@ export class ClothSolver {
   /** Bending quads: wing c, wing d, edge a, edge b (particle indices). */
   quads: Uint32Array
   quadAngle: Float32Array
+  /** Per quad: the 4 bending weights (same order) and Σ w·k². */
+  private quadK: Float32Array
+  private quadW: Float32Array
+  /** Per quad: position offsets (3 × index) and k·w of the 4 points. */
+  private quadAt: Uint32Array
+  private quadKW: Float32Array
+  /** Rest bend 2·sin(θ/2) per quad, for the current `bendRestKeep`. */
+  private quadRest: Float32Array
+  private quadKeep = NaN
   thick: Uint32Array
   thickLen: Float32Array
   /** Long-range attachment: nearest pin per particle (−1 = none) and max distance. */
@@ -296,6 +306,8 @@ export class ClothSolver {
 
   grabSet: { i: number; w: number; ox: number; oy: number; oz: number }[] = []
   grabId = -1
+  /** Where the hand is now. */
+  private hand = [0, 0, 0]
   time = 0
   releaseT = 0
   releaseTotal = 1
@@ -311,9 +323,27 @@ export class ClothSolver {
   private hashStart: Int32Array
   private hashEntries: Int32Array
   private hashCells: Int32Array // cell xyz per particle, then its hash
+  private hashPos: Float32Array // positions in hashEntries order
+
+  // sleeve–body contacts: particle, triangle (3 particles)
+  private contacts: Uint32Array
+  private contactCount = 0
+  /** Particles of each sleeve. */
+  private sleeves: Uint32Array[]
+  private close: Uint32Array
+  /** Garment part per particle: 0 body, 1 / 2 the sleeves. */
+  private part: Uint8Array
+  private pattern: Float32Array
+  private normals: Float32Array
+  /** Triangles around each particle: fan[fanStart[i] … fanStart[i + 1]]. */
+  private fanStart: Uint32Array
+  private fan: Uint32Array
+  /** Nearest sleeve particle per body particle this search, and its squared distance. */
+  private nearest: Int32Array
+  private nearestD: Float32Array
+  private bary = new Float64Array(7)
 
   private scratch = new Float32Array(3)
-  private grad = new Float64Array(12)
   private fit = new Float64Array(9)
   private tq = [0, 0, 0, 0]
   private tq2 = [0, 0, 0, 0]
@@ -365,11 +395,24 @@ export class ClothSolver {
     this.meanEdge = sum / Math.max(1, this.edgeLen.length)
 
     this.quads = this.buildQuads()
-    this.quadAngle = new Float32Array(this.quads.length / 4)
-    for (let k = 0; k < this.quadAngle.length; k++) {
-      const [c, d, a, b] = this.quads.subarray(4 * k, 4 * k + 4)
-      const t = dihedral(r, c * 3, d * 3, a * 3, b * 3)
-      this.quadAngle[k] = Number.isFinite(t) ? t : 0
+    const nq = this.quads.length / 4
+    this.quadAngle = new Float32Array(nq)
+    this.quadK = new Float32Array(nq * 4)
+    this.quadW = new Float32Array(nq)
+    this.quadAt = this.quads.map((i) => i * 3)
+    this.quadKW = new Float32Array(nq * 4)
+    this.quadRest = new Float32Array(nq)
+    for (let k = 0; k < nq; k++) {
+      const [ci, di, ai, bi] = this.quads.subarray(4 * k, 4 * k + 4)
+      const c = ci * 3, d = di * 3, a = ai * 3, b = bi * 3
+      this.quadAngle[k] = dihedral(r, c, d, a, b)
+      const e = Math.max(Math.hypot(r[b] - r[a], r[b + 1] - r[a + 1], r[b + 2] - r[a + 2]), 1e-6)
+      const ca = cot(r, a, b, c), cb = cot(r, b, a, c), da = cot(r, a, b, d), db = cot(r, b, a, d)
+      const K = [-(ca + cb) / e, -(da + db) / e, (cb + db) / e, (ca + da) / e]
+      this.quadK.set(K, 4 * k)
+      const w = this.invMass
+      this.quadKW.set([K[0] * w[ci], K[1] * w[di], K[2] * w[ai], K[3] * w[bi]], 4 * k)
+      this.quadW[k] = w[ci] * K[0] ** 2 + w[di] * K[1] ** 2 + w[ai] * K[2] ** 2 + w[bi] * K[3] ** 2
     }
 
     const geo = geodesicFromPins(this.n, this.edges, this.edgeLen, this.pins)
@@ -381,6 +424,24 @@ export class ClothSolver {
     this.hashStart = new Int32Array(table + 1)
     this.hashEntries = new Int32Array(this.n)
     this.hashCells = new Int32Array(this.n * 4)
+    this.hashPos = new Float32Array(this.n * 3)
+
+    const n = this.n
+    this.part = new Uint8Array(n)
+    this.pattern = pat ?? new Float32Array(n * 2)
+    if (init.sleeve && pat) for (let i = 0; i < n; i++) this.part[i] = init.sleeve[i] > 0.5 ? 1 : init.sleeve[i] < -0.5 ? 2 : 0
+    this.sleeves = [1, 2].map((s) => new Uint32Array([...this.part.keys()].filter((i) => this.part[i] === s))).filter((l) => l.length)
+    this.close = new Uint32Array(n)
+    this.contacts = new Uint32Array(n * 4)
+    this.normals = new Float32Array(n * 3)
+    this.nearest = new Int32Array(n)
+    this.nearestD = new Float32Array(n)
+    this.fanStart = new Uint32Array(n + 1)
+    for (const i of this.tris) this.fanStart[i + 1]++
+    for (let i = 0; i < n; i++) this.fanStart[i + 1] += this.fanStart[i]
+    this.fan = new Uint32Array(this.tris.length)
+    const at = this.fanStart.slice()
+    for (let k = 0; k < this.tris.length; k++) this.fan[at[this.tris[k]]++] = k - (k % 3)
 
     const s = init.start
     this.pivot = [s.x, s.y, s.z]
@@ -552,6 +613,7 @@ export class ClothSolver {
     this.grabId = grab.id
     const p = this.pos
     const c = grab.id * 3
+    this.hand = [p[c], p[c + 1], p[c + 2]]
     this.grabSet = []
     for (let i = 0; i < this.n; i++) {
       if (this.isPin[i]) continue
@@ -580,31 +642,34 @@ export class ClothSolver {
   }
 
   private solveBending(compliance: number, keep: number, h2: number) {
-    const p = this.pos, w = this.invMass, quads = this.quads, g = this.grad
+    const p = this.pos, at = this.quadAt, K = this.quadK, KW = this.quadKW, W = this.quadW, R = this.quadRest
+    if (keep !== this.quadKeep) {
+      this.quadKeep = keep
+      for (let k = 0; k < R.length; k++) {
+        const rest = this.quadAngle[k]
+        R[k] = 2 * Math.sin((rest > SEAM_ANGLE ? rest : rest * keep) / 2)
+      }
+    }
     const alpha = compliance / h2
-    for (let k = 0; k < this.quadAngle.length; k++) {
-      const c = quads[4 * k], d = quads[4 * k + 1], a = quads[4 * k + 2], b = quads[4 * k + 3]
-      const theta = dihedral(p, c * 3, d * 3, a * 3, b * 3, g)
-      if (!Number.isFinite(theta)) continue
-      const rest = this.quadAngle[k]
-      const C = wrapAngle(theta - (Math.abs(rest) > SEAM_ANGLE ? rest : rest * keep))
-      const wc = w[c], wd = w[d], wa = w[a], wb = w[b]
-      const denom =
-        wc * (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]) +
-        wd * (g[3] * g[3] + g[4] * g[4] + g[5] * g[5]) +
-        wa * (g[6] * g[6] + g[7] * g[7] + g[8] * g[8]) +
-        wb * (g[9] * g[9] + g[10] * g[10] + g[11] * g[11]) +
-        alpha
-      if (denom < 1e-12) continue
-      const l = -C / denom
-      let j = c * 3, s = l * wc
-      p[j] += s * g[0]; p[j + 1] += s * g[1]; p[j + 2] += s * g[2]
-      j = d * 3; s = l * wd
-      p[j] += s * g[3]; p[j + 1] += s * g[4]; p[j + 2] += s * g[5]
-      j = a * 3; s = l * wa
-      p[j] += s * g[6]; p[j + 1] += s * g[7]; p[j + 2] += s * g[8]
-      j = b * 3; s = l * wb
-      p[j] += s * g[9]; p[j + 1] += s * g[10]; p[j + 2] += s * g[11]
+    for (let k = 0; k < R.length; k++) {
+      const q = 4 * k
+      const c = at[q], d = at[q + 1], a = at[q + 2], b = at[q + 3]
+      const kc = K[q], kd = K[q + 1], ka = K[q + 2], kb = K[q + 3]
+      const x = kc * p[c] + kd * p[d] + ka * p[a] + kb * p[b]
+      const y = kc * p[c + 1] + kd * p[d + 1] + ka * p[a + 1] + kb * p[b + 1]
+      const z = kc * p[c + 2] + kd * p[d + 2] + ka * p[a + 2] + kb * p[b + 2]
+      const bend = Math.sqrt(x * x + y * y + z * z)
+      if (bend < 1e-7) continue
+      const l = (R[k] - bend) / (W[k] + alpha) / bend
+      const lx = l * x, ly = l * y, lz = l * z
+      let s = KW[q]
+      p[c] += s * lx; p[c + 1] += s * ly; p[c + 2] += s * lz
+      s = KW[q + 1]
+      p[d] += s * lx; p[d + 1] += s * ly; p[d + 2] += s * lz
+      s = KW[q + 2]
+      p[a] += s * lx; p[a + 1] += s * ly; p[a + 2] += s * lz
+      s = KW[q + 3]
+      p[b] += s * lx; p[b + 1] += s * ly; p[b + 2] += s * lz
     }
   }
 
@@ -681,7 +746,12 @@ export class ClothSolver {
       start[k] = acc
     }
     start[table] = acc
-    for (let i = 0; i < n; i++) entries[--start[cells[n * 3 + i]]] = i
+    const hp = this.hashPos
+    for (let i = 0; i < n; i++) {
+      const e = --start[cells[n * 3 + i]]
+      entries[e] = i
+      hp[e * 3] = p[i * 3]; hp[e * 3 + 1] = p[i * 3 + 1]; hp[e * 3 + 2] = p[i * 3 + 2]
+    }
 
     const q2 = radius * radius
     const t2 = thickness * thickness
@@ -696,10 +766,10 @@ export class ClothSolver {
           for (let oz = sz; oz <= sz + 1; oz++) {
             const hc = hash(cx + ox, cy + oy, cz + oz)
             for (let e = start[hc]; e < start[hc + 1]; e++) {
-              const j = entries[e]
-              if (j <= i || (this.isPin[i] && this.isPin[j])) continue
-              const dx = p[j * 3] - x, dy = p[j * 3 + 1] - y, dz = p[j * 3 + 2] - z
+              const dx = hp[e * 3] - x, dy = hp[e * 3 + 1] - y, dz = hp[e * 3 + 2] - z
               if (dx * dx + dy * dy + dz * dz > q2) continue
+              const j = entries[e]
+              if (j <= i || (this.isPin[i] && this.isPin[j]) || this.apart(i, j)) continue
               const rx = r[j * 3] - r[i * 3], ry = r[j * 3 + 1] - r[i * 3 + 1], rz = r[j * 3 + 2] - r[i * 3 + 2]
               const rest2 = rx * rx + ry * ry + rz * rz
               // neighbours that start closer than the thickness may stay as close as they started
@@ -718,6 +788,153 @@ export class ClothSolver {
               this.pairMin[this.pairCount++] = min
             }
           }
+    }
+  }
+
+  /** The pointer moves on a flat plane: how far toward the viewer the hand must go to stay in
+   *  front of the other parts of the garment instead of dragging a sleeve through them. */
+  private handLift(x: number, y: number, z: number, g: NonNullable<ClothInput['grab']>, gap: number): number {
+    const p = this.pos
+    let lift = 0
+    for (let i = 0; i < this.n; i++) {
+      if (!this.apart(i, g.id)) continue
+      const dx = p[i * 3] - x, dy = p[i * 3 + 1] - y, dz = p[i * 3 + 2] - z
+      const toward = dx * g.nx + dy * g.ny + dz * g.nz
+      if (toward + gap > lift && dx * dx + dy * dy + dz * dz - toward * toward < HAND_RADIUS * HAND_RADIUS) lift = toward + gap
+    }
+    return lift
+  }
+
+  /** A sleeve and the body (or the other sleeve), not two walls of the same tube. */
+  private apart(i: number, j: number): boolean {
+    if (this.part[i] === this.part[j]) return false
+    const q = this.pattern
+    return Math.hypot(q[i * 2] - q[j * 2], q[i * 2 + 1] - q[j * 2 + 1]) > SAME_TUBE
+  }
+
+  /** Nearest body triangle per sleeve particle, and nearest sleeve triangle per body particle. */
+  private findSleeveContacts(gap: number) {
+    this.contactCount = 0
+    if (!this.sleeves.length) return
+    const p = this.pos, n = this.n, t = this.tris, N = this.normals
+    N.fill(0)
+    for (let k = 0; k < t.length; k += 3) {
+      const a = t[k] * 3, b = t[k + 1] * 3, c = t[k + 2] * 3
+      const ux = p[b] - p[a], uy = p[b + 1] - p[a + 1], uz = p[b + 2] - p[a + 2]
+      const vx = p[c] - p[a], vy = p[c + 1] - p[a + 1], vz = p[c + 2] - p[a + 2]
+      const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx
+      N[a] += nx; N[a + 1] += ny; N[a + 2] += nz
+      N[b] += nx; N[b + 1] += ny; N[b + 2] += nz
+      N[c] += nx; N[c + 1] += ny; N[c + 2] += nz
+    }
+    const reach = this.meanEdge * SLEEVE_REACH, reach2 = reach * reach
+    const near = this.nearest, nearD = this.nearestD
+    near.fill(-1)
+    nearD.fill(reach2)
+    const close = this.close
+    for (const list of this.sleeves) {
+      // only what's inside the sleeve's box can touch it
+      let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity
+      for (const i of list) {
+        const x = p[i * 3], y = p[i * 3 + 1], z = p[i * 3 + 2]
+        x0 = Math.min(x0, x); y0 = Math.min(y0, y); z0 = Math.min(z0, z)
+        x1 = Math.max(x1, x); y1 = Math.max(y1, y); z1 = Math.max(z1, z)
+      }
+      const own = this.part[list[0]]
+      let count = 0
+      for (let j = 0; j < n; j++) {
+        const x = p[j * 3], y = p[j * 3 + 1], z = p[j * 3 + 2]
+        if (this.part[j] !== own && x > x0 - reach && x < x1 + reach && y > y0 - reach && y < y1 + reach && z > z0 - reach && z < z1 + reach)
+          close[count++] = j
+      }
+      for (const i of list) {
+        const x = p[i * 3], y = p[i * 3 + 1], z = p[i * 3 + 2]
+        for (let k = 0; k < count; k++) {
+          const j = close[k]
+          const dx = p[j * 3] - x, dy = p[j * 3 + 1] - y, dz = p[j * 3 + 2] - z
+          const d = dx * dx + dy * dy + dz * dz
+          if (d >= reach2 || (d >= nearD[i] && d >= nearD[j]) || !this.apart(i, j)) continue
+          if (d < nearD[i]) { nearD[i] = d; near[i] = j }
+          if (d < nearD[j]) { nearD[j] = d; near[j] = i }
+        }
+      }
+    }
+    for (let i = 0; i < n; i++) if (near[i] >= 0 && !this.isPin[i]) this.addContact(i, near[i], gap)
+  }
+
+  /** Contact of particle i with the triangle around particle j that it's closest to. */
+  private addContact(i: number, j: number, gap: number) {
+    const t = this.tris, N = this.normals, o = this.bary
+    let best = -1, bestOut = Infinity, dist = 0
+    for (let e = this.fanStart[j]; e < this.fanStart[j + 1]; e++) {
+      const k = this.fan[e]
+      if (!this.project(i * 3, t[k] * 3, t[k + 1] * 3, t[k + 2] * 3)) continue
+      const out = Math.max(0, -o[0], -o[1], -o[2])
+      if (out < bestOut) { bestOut = out; best = k; dist = o[3] }
+    }
+    // the parts touch outside to outside: a wall facing the same way isn't what touches
+    const facing = N[i * 3] * N[j * 3] + N[i * 3 + 1] * N[j * 3 + 1] + N[i * 3 + 2] * N[j * 3 + 2]
+    if (best < 0 || (facing > 0 && (this.part[i] === 0 || dist > 0))) return
+    // already well inside (some rest drapes are): sleeve and body would each push the other
+    // the wrong way and tangle, so only its edge, where it still touches, works it loose
+    if (dist < -gap / 2) return
+    const o4 = this.contactCount++ * 4, c = this.contacts
+    c[o4] = i; c[o4 + 1] = t[best]; c[o4 + 2] = t[best + 1]; c[o4 + 3] = t[best + 2]
+  }
+
+  /** Project particle i on a triangle's plane → `bary`: 3 barycentrics, signed distance, unit normal. */
+  private project(i: number, a: number, b: number, c: number): boolean {
+    const p = this.pos, o = this.bary
+    const ux = p[b] - p[a], uy = p[b + 1] - p[a + 1], uz = p[b + 2] - p[a + 2]
+    const vx = p[c] - p[a], vy = p[c + 1] - p[a + 1], vz = p[c + 2] - p[a + 2]
+    const wx = p[i] - p[a], wy = p[i + 1] - p[a + 1], wz = p[i + 2] - p[a + 2]
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx
+    const l2 = nx * nx + ny * ny + nz * nz
+    if (l2 < 1e-16) return false
+    const bb = ((wy * vz - wz * vy) * nx + (wz * vx - wx * vz) * ny + (wx * vy - wy * vx) * nz) / l2
+    const bc = ((uy * wz - uz * wy) * nx + (uz * wx - ux * wz) * ny + (ux * wy - uy * wx) * nz) / l2
+    const l = 1 / Math.sqrt(l2)
+    o[0] = 1 - bb - bc; o[1] = bb; o[2] = bc
+    o[3] = (wx * nx + wy * ny + wz * nz) * l
+    o[4] = nx * l; o[5] = ny * l; o[6] = nz * l
+    return true
+  }
+
+  /** Hold every sleeve–body contact at least `gap` apart, on the outside. */
+  private solveSleeveContacts(gap: number, h: number) {
+    const p = this.pos, prev = this.prev, w = this.invMass, list = this.contacts, o = this.bary
+    for (let k = 0; k < this.contactCount * 4; k += 4) {
+      const ia = list[k + 1], ib = list[k + 2], ic = list[k + 3], i = list[k] * 3
+      const a = ia * 3, b = ib * 3, c = ic * 3
+      if (!this.project(i, a, b, c)) continue
+      const u = o[0], v = o[1], t = o[2], nx = o[4], ny = o[5], nz = o[6]
+      const depth = gap - o[3]
+      // slid off the triangle: a neighbour takes over at the next search
+      if (depth <= 0 || u < -0.2 || v < -0.2 || t < -0.2) continue
+      const wi = w[list[k]], wa = w[ia] * u, wb = w[ib] * v, wc = w[ic] * t
+      // motion this substep relative to the triangle
+      const rx = p[i] - prev[i] - u * (p[a] - prev[a]) - v * (p[b] - prev[b]) - t * (p[c] - prev[c])
+      const ry = p[i + 1] - prev[i + 1] - u * (p[a + 1] - prev[a + 1]) - v * (p[b + 1] - prev[b + 1]) - t * (p[c + 1] - prev[c + 1])
+      const rz = p[i + 2] - prev[i + 2] - u * (p[a + 2] - prev[a + 2]) - v * (p[b + 2] - prev[b + 2]) - t * (p[c + 2] - prev[c + 2])
+      const rn = rx * nx + ry * ny + rz * nz
+      // only stopping the approach is a real impulse; undoing older overlap must not add
+      // speed, so that part moves `prev` along (and only the sleeve asks for it: pushes from
+      // both sides can disagree and crumple the body)
+      const stop = Math.min(depth, Math.max(0, -rn))
+      const ease = this.part[list[k]] ? Math.min(depth - stop, SEPARATE_SPEED * h) : 0
+      const l = 1 / (wi + wa * u + wb * v + wc * t), f = COLLISION_FRICTION
+      const ex = nx * ease * l, ey = ny * ease * l, ez = nz * ease * l
+      const dx = ex + (nx * stop + (rn * nx - rx) * f) * l
+      const dy = ey + (ny * stop + (rn * ny - ry) * f) * l
+      const dz = ez + (nz * stop + (rn * nz - rz) * f) * l
+      p[i] += dx * wi; p[i + 1] += dy * wi; p[i + 2] += dz * wi
+      p[a] -= dx * wa; p[a + 1] -= dy * wa; p[a + 2] -= dz * wa
+      p[b] -= dx * wb; p[b + 1] -= dy * wb; p[b + 2] -= dz * wb
+      p[c] -= dx * wc; p[c + 1] -= dy * wc; p[c + 2] -= dz * wc
+      prev[i] += ex * wi; prev[i + 1] += ey * wi; prev[i + 2] += ez * wi
+      prev[a] -= ex * wa; prev[a + 1] -= ey * wa; prev[a + 2] -= ez * wa
+      prev[b] -= ex * wb; prev[b + 1] -= ey * wb; prev[b + 2] -= ez * wb
+      prev[c] -= ex * wc; prev[c + 1] -= ey * wc; prev[c + 2] -= ez * wc
     }
   }
 
@@ -862,9 +1079,12 @@ export class ClothSolver {
     const calm = !!input.target.calm
     this.updateGrab(input.grab, cfg.grabRadius, cfg.grabFalloff, cfg.releaseTime)
     // the grab target can't drag fabric further than grabMaxPull from where it hangs
+    const gap = cfg.selfCollision * this.meanEdge
     let gx = 0, gy = 0, gz = 0
     if (input.grab) {
-      gx = input.grab.x; gy = input.grab.y; gz = input.grab.z
+      const g = input.grab
+      const lift = gap > 0 ? this.handLift(g.x, g.y, g.z, g, gap) : 0
+      gx = g.x + g.nx * lift; gy = g.y + g.ny * lift; gz = g.z + g.nz * lift
       const r = this.scratch
       this.toWorld(this.grabId, r, 0)
       const dx = gx - r[0], dy = gy - r[1], dz = gz - r[2]
@@ -873,8 +1093,12 @@ export class ClothSolver {
         const s = cfg.grabMaxPull / d
         gx = r[0] + dx * s; gy = r[1] + dy * s; gz = r[2] + dz * s
       }
+      const o = this.hand
+      const far = Math.hypot(gx - o[0], gy - o[1], gz - o[2])
+      const k = Math.min(1, (HAND_SPEED * frameDt) / Math.max(far, 1e-9))
+      gx = o[0] += (gx - o[0]) * k; gy = o[1] += (gy - o[1]) * k; gz = o[2] += (gz - o[2]) * k
     }
-    this.buildPairs(cfg.selfCollision * this.meanEdge)
+    this.buildPairs(gap)
     // velocity-level damping is safe to apply once per frame
     const settle = this.releaseT > 0 ? cfg.releaseDamping * (this.releaseT / this.releaseTotal) : 0
     this.releaseT = Math.max(0, this.releaseT - frameDt)
@@ -924,6 +1148,10 @@ export class ClothSolver {
       this.solveVolume()
       if (input.grab) this.solveGrab(gx, gy, gz, cfg.grabCompliance, h2)
       this.solveCollisions()
+      if (gap > 0) {
+        if (s % SLEEVE_EVERY === 0) this.findSleeveContacts(gap)
+        this.solveSleeveContacts(gap, h)
+      }
       this.solveAttachments()
       this.projectHanger(h, calm)
 

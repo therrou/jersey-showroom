@@ -43,11 +43,11 @@ export const physics = {
     flipDamping: 0.55,
     /** Pointer breeze strength. */
     wind: 0.7,
-    /** Dihedral bending compliance (1/(N·m)): higher = floppier fabric. ~5e3 ≈ a heavy
-     *  knit at this cage resolution. */
-    bendCompliance: 5e3,
+    /** Dihedral bending compliance (1/(N·m)): higher = floppier fabric. 2e4 = soft
+     *  folds and a rippling hem; from ~4.5e4 a sleeve can fling across the chest. */
+    bendCompliance: 2e4,
     /** How much of the Blender drape's curvature the fabric remembers (0 = rests flat). */
-    bendRestKeep: 0.25,
+    bendRestKeep: 0.15,
     /** Quadratic air drag; ½ρC_d of real air is ≈ 0.6. */
     aero: 0.6,
     /** Grab-and-pull: attachment compliance (m/N, higher = looser grip), soft patch radius
@@ -69,7 +69,7 @@ export const physics = {
     maxSpeed: 8,
   },
 
-  /** The modal cloth on Rapier soft bodies (default; `?solver=xpbd` = the custom solver). */
+  /** The modal cloth on Rapier soft bodies (`?solver=rapier`; the default is the custom XPBD solver). */
   rapierCloth: {
     /** Rapier substeps per 1/60 s step, and extra PGS iterations per substep (Rapier's
      *  default 3 doubles the cost). Fewer = stretchier; long-range attachments cap the sag. */
@@ -95,7 +95,7 @@ export const physics = {
 
 export type ClothSolverKind = 'rapier' | 'xpbd'
 export const CLOTH_SOLVER: ClothSolverKind =
-  typeof location !== 'undefined' && new URLSearchParams(location.search).get('solver') === 'xpbd' ? 'xpbd' : 'rapier'
+  typeof location !== 'undefined' && new URLSearchParams(location.search).get('solver') === 'rapier' ? 'rapier' : 'xpbd'
 
 export type PhysicsConfig = typeof physics
 
@@ -128,12 +128,12 @@ export const CLOTH_FEEL: Record<string, ModalFeel> = {
   },
   default: {
     grabCompliance: 0.05, grabRadius: 0.05, grabMaxPull: 0.3, grabFalloff: 2, damping: 1.2, releaseDamping: 0,
-    releaseTime: 0.5, maxSpeed: 8, aero: 0.6, bendCompliance: 5e3, bendRestKeep: 0.25, stretchCompliance: 2e-8,
+    releaseTime: 0.5, maxSpeed: 8, aero: 0.6, bendCompliance: 2e4, bendRestKeep: 0.15, stretchCompliance: 2e-8,
     compressionCompliance: 0.1, selfCollision: 0.65, swingDamping: 2,
   },
   'light jersey': {
     grabCompliance: 0.03, grabRadius: 0.045, grabMaxPull: 0.35, grabFalloff: 2.4, damping: 0.7, releaseDamping: 0,
-    releaseTime: 0.35, maxSpeed: 8, aero: 0.5, bendCompliance: 1.2e4, bendRestKeep: 0.15, stretchCompliance: 2e-8,
+    releaseTime: 0.35, maxSpeed: 8, aero: 0.5, bendCompliance: 3e4, bendRestKeep: 0.1, stretchCompliance: 2e-8,
     compressionCompliance: 0.2, selfCollision: 0.6, swingDamping: 1.4,
   },
 }

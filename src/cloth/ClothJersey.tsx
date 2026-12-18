@@ -7,6 +7,7 @@ import { jerseyAssets, jerseyKit } from '../jersey/assets'
 import { mergeSeamNormals } from '../jersey/JerseyGeometry'
 import { createFabricMaterial } from '../jersey/fabricMaterial'
 import { applySkin, createSkinScratch, pickParticle } from '../jersey/skin'
+import { sleeveRig } from '../jersey/sleeves'
 import { jerseySeed, jerseyVariety, restParticles } from '../jersey/variety'
 import { JERSEY_DROP } from '../scene/rackLayout'
 import { Hanger } from '../scene/Hanger'
@@ -25,6 +26,9 @@ const PERF = typeof location !== 'undefined' && new URLSearchParams(location.sea
 export const CLOTH_GRID = { high: { cols: 48, rows: 36, substeps: 10 }, low: { cols: 30, rows: 23, substeps: 8 } }
 export const modalKitWidth = (q: 'high' | 'low') => (q === 'high' ? 4096 : 2048)
 const WIND_RADIUS = 0.24
+/** Steps the worker may have waiting. With only one, a late step leaves it idle until the next
+ *  frame, so the following (double) step is late too, and the cloth drops to half rate. */
+const IN_FLIGHT = 2
 /** A press on the fabric that moves less than this and lets go quickly is a click (flip). */
 const CLICK_SLOP = 6 // px
 const CLICK_MS = 350
@@ -87,12 +91,15 @@ export function ClothJersey({ index, start, target, fade, interactive, onReady, 
   const [ready, setReady] = useState(false)
   const io = useRef({
     worker: null as Worker | null,
-    busy: true,
+    /** Messages the worker hasn't answered (full until its first frame: it's still starting). */
+    pending: IN_FLIGHT,
     latest: null as WorkerOut | null,
     spare: null as Float32Array | null,
     grab: null as ClothInput['grab'],
     grabPlane: new THREE.Plane(),
     perfAt: 0,
+    /** Display time (s) not yet sent to the solver. */
+    owed: 0,
   })
 
   // Worker lifecycle: build constraints once, settle at the spawn pose, then stream.
@@ -100,10 +107,13 @@ export function ClothJersey({ index, start, target, fade, interactive, onReady, 
     const worker = new Worker(new URL('./cloth.worker.ts', import.meta.url), { type: 'module' })
     const s = io.current
     s.worker = worker
-    s.busy = true
+    s.pending = IN_FLIGHT
+    let started = false
     worker.onmessage = (e: MessageEvent<WorkerOut>) => {
-      s.latest = e.data
-      s.busy = false
+      s.pending = started ? s.pending - 1 : 0
+      started = true
+      // falling asleep right after a frame nobody has drawn yet: still draw it
+      if (e.data.type === 'frame' || s.latest?.type !== 'frame') s.latest = e.data
     }
     worker.postMessage({
       type: 'init',
@@ -116,6 +126,7 @@ export function ClothJersey({ index, start, target, fade, interactive, onReady, 
         pins: source.pins,
         triangles: source.triangles,
         pattern: source.pattern,
+        sleeve: sleeveRig(source).particles,
         draped: source.draped,
         drop: JERSEY_DROP,
         seed: jerseySeed(index),
@@ -144,6 +155,8 @@ export function ClothJersey({ index, start, target, fade, interactive, onReady, 
       hangerRef.current?.traverse((o) => ((o as THREE.Mesh).castShadow = casting))
     }
     const s = io.current
+    // frames that pass while the worker is busy still count, or the cloth runs in slow motion
+    s.owed = ready ? s.owed + dt : dt
     const frame = s.latest
     if (frame?.type === 'idle') {
       // the cloth is asleep: nothing to re-skin, just take the buffer back
@@ -163,7 +176,7 @@ export function ClothJersey({ index, start, target, fade, interactive, onReady, 
       geometry.computeBoundingSphere()
       if (PERF && performance.now() - s.perfAt > 2000) {
         s.perfAt = performance.now()
-        console.info(`[cloth] ${CLOTH_SOLVER} ${frame.ms.toFixed(1)} ms/step (budget 16.7)`)
+        console.info(`[cloth] ${CLOTH_SOLVER} ${frame.ms.toFixed(1)} ms per 1/60 s (budget 16.7)`)
       }
       const q = frame.pose
       hangerRef.current?.position.set(q[0], q[1], q[2])
@@ -175,11 +188,11 @@ export function ClothJersey({ index, start, target, fade, interactive, onReady, 
         onReady?.()
       }
     }
-    if (!s.busy && s.worker && target.current) {
+    if (s.pending < IN_FLIGHT && s.worker && target.current) {
       const wind = modalPointer.on && interactive && !s.grab
       const g = m(physics.modal.wind)
       const input: ClothInput = {
-        dt,
+        dt: s.owed,
         cfg: physics.modal,
         target: { ...target.current },
         wind: {
@@ -196,7 +209,8 @@ export function ClothJersey({ index, start, target, fade, interactive, onReady, 
       }
       const buffer = s.spare ?? new Float32Array(source.particles.length)
       s.spare = null
-      s.busy = true
+      s.pending++
+      s.owed = 0
       s.worker.postMessage(
         { type: 'step', input, buffer, rapierCloth: physics.rapierCloth } satisfies WorkerIn,
         [buffer.buffer],
@@ -222,7 +236,7 @@ export function ClothJersey({ index, start, target, fade, interactive, onReady, 
     const s = io.current
     const normal = camera.getWorldDirection(new THREE.Vector3()).negate()
     s.grabPlane.setFromNormalAndCoplanarPoint(normal, e.point)
-    s.grab = { id: pickParticle(source, best), x: e.point.x, y: e.point.y, z: e.point.z }
+    s.grab = { id: pickParticle(source, best), x: e.point.x, y: e.point.y, z: e.point.z, nx: normal.x, ny: normal.y, nz: normal.z }
     gl.domElement.style.cursor = 'grabbing'
 
     const ray = new THREE.Raycaster()
@@ -237,7 +251,7 @@ export function ClothJersey({ index, start, target, fade, interactive, onReady, 
       const rect = gl.domElement.getBoundingClientRect()
       ndc.set(((ev.clientX - rect.left) / rect.width) * 2 - 1, -((ev.clientY - rect.top) / rect.height) * 2 + 1)
       ray.setFromCamera(ndc, camera)
-      if (s.grab && ray.ray.intersectPlane(s.grabPlane, hit)) s.grab = { id: s.grab.id, x: hit.x, y: hit.y, z: hit.z }
+      if (s.grab && ray.ray.intersectPlane(s.grabPlane, hit)) s.grab = { ...s.grab, x: hit.x, y: hit.y, z: hit.z }
     }
     const up = (ev: PointerEvent) => {
       if (ev.type === 'pointerup' && !dragged && performance.now() - t0 < CLICK_MS) useRack.getState().toggleFlip()
