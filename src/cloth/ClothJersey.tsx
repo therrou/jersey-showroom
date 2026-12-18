@@ -9,7 +9,7 @@ import { createFabricMaterial } from '../jersey/fabricMaterial'
 import { applySkin, createSkinScratch, pickParticle } from '../jersey/skin'
 import { sleeveRig } from '../jersey/sleeves'
 import { jerseySeed, jerseyVariety, restParticles } from '../jersey/variety'
-import { JERSEY_DROP } from '../scene/rackLayout'
+import { HANGER_BAR, JERSEY_DROP } from '../scene/rackLayout'
 import { Hanger } from '../scene/Hanger'
 import { useRack } from '../state/store'
 import type { ClothInput, ClothTarget } from './ClothSolver'
@@ -129,6 +129,7 @@ export function ClothJersey({ index, start, target, fade, interactive, onReady, 
         sleeve: sleeveRig(source).particles,
         draped: source.draped,
         drop: JERSEY_DROP,
+        bar: HANGER_BAR,
         seed: jerseySeed(index),
         substeps: grid.substeps,
         start,

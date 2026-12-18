@@ -4,6 +4,9 @@ export const RAIL_Y = 0.95
 export const RAIL_LENGTH = 2.85
 /** Hook pivot → top of the collar. */
 export const JERSEY_DROP = 0.13
+/** Centreline of the wooden hanger bar (x, y; origin = top of the collar): drawn by Hanger,
+ *  and what the modal's cloth rests on. ~3 cm inside the shoulders. */
+export const HANGER_BAR: [number, number][] = [[-0.19, -0.066], [-0.1, -0.045], [0, -0.034], [0.1, -0.045], [0.19, -0.066]]
 /** Rail space taken by a jersey hanging side-on vs turned to face the viewer. */
 export const SLOT_SIDE = 0.165
 export const SLOT_FACE = 0.82

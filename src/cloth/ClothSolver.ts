@@ -34,6 +34,8 @@ export interface ClothInit {
   sleeve?: Float32Array
   draped: boolean // rest positions are already the hanging drape (GLB): keep them as is
   drop: number // pivot → collar
+  /** Centreline of the hanger bar the cloth rests on (x, y in garment space, z = 0). */
+  bar?: [number, number][]
   seed: number // per-jersey drape variation
   substeps: number
   start: { x: number; y: number; z: number; yaw: number }
@@ -96,11 +98,15 @@ export interface ClothInput {
 
 const GRAVITY = -9.81
 const MASS = 0.42 // kg, a replica jersey
-const HANGER_MASS = 0.15 // kg, spread over the pins
+const HANGER_MASS = 0.5 // kg, spread over the pins: heavy enough that a pull drapes the fabric before it tips the hanger
 // Rest-shape drape for the flat procedural pattern: soft vertical folds that deepen toward
 // the hem, and the hem gathers in slightly.
 const FOLD_DEPTH = 0.02
 const HEM_GATHER = 0.04
+
+/** The cloth stays this far (m) from the bar's centreline: the bar plus enough for a flat
+ *  triangle between two particles to clear it. */
+const BAR_RADIUS = 0.024
 
 const SWING_MAX = 0.6
 /** Extra deformation damping (1/s) and swing straightening (1/s) while carried. */
@@ -123,7 +129,7 @@ const SAME_TUBE = 0.1
 const SLEEVE_EVERY = 5
 /** The hand follows the pointer at most this fast (m/s): quicker, and it would jump a sleeve
  *  past the body between two steps. */
-const HAND_SPEED = 1.5
+const HAND_SPEED = 1
 /** Radius of the hand holding a sleeve in front of the body (m). */
 const HAND_RADIUS = 0.05
 /** Fabric that already overlaps separates this fast (m/s): all at once would yank it. */
@@ -143,8 +149,42 @@ const SLEEP_TIME = 0.5
  *  last slow creep fades smoothly into sleep instead of lingering. */
 const EASE_SPEED = 0.06
 const EASE_RATE = 2.5
+/** Left alone this long (s), the whole cloth eases out too, fading in up to QUIET_RATE (1/s)
+ *  over as long again; by QUIET_MAX it sleeps even if an overlap in contact still fidgets. */
+const QUIET_TIME = 3
+const QUIET_RATE = 5
+const QUIET_MAX = 15
+/** A tangle can't find its own way out. This long (s) after a drop, fabric that's still
+ *  turned inside out or pushed through itself lets go of all contact and glides back to its
+ *  drape (1/s) for UNTANGLE_TIME, at most UNTANGLE_TRIES times. */
+const UNTANGLE_AFTER = 0.7
+const UNTANGLE_TIME = 0.7
+const UNTANGLE_RATE = 8
+const UNTANGLE_TRIES = 3
+/** Walls that lie on the wrong side of each other separate this fast (m/s). */
+const UNFOLD_SPEED = 0.5
 /** Creases sharper than this (rad) are seams and hems: they keep their full rest angle. */
 const SEAM_ANGLE = 1
+
+/**
+ * Reorder constraints (`size` particles each) so that neighbours in the list share no
+ * particle: the CPU can then overlap their work instead of waiting for each result.
+ */
+function independent(list: Uint32Array, size: number, n: number): Uint32Array {
+  const groups: number[][] = Array.from({ length: 32 }, () => [])
+  const used = new Uint32Array(n) // bit g: the particle is already in group g
+  for (let k = 0; k < list.length; k += size) {
+    let taken = 0
+    for (let c = 0; c < size; c++) taken |= used[list[k + c]]
+    let g = 0
+    while (g < 31 && taken & (1 << g)) g++
+    for (let c = 0; c < size; c++) {
+      used[list[k + c]] |= 1 << g
+      groups[g].push(list[k + c])
+    }
+  }
+  return new Uint32Array(groups.flat())
+}
 
 function drapeRest(flat: Float32Array, seed: number): Float32Array {
   const out = new Float32Array(flat)
@@ -306,17 +346,28 @@ export class ClothSolver {
 
   grabSet: { i: number; w: number; ox: number; oy: number; oz: number }[] = []
   grabId = -1
-  /** Where the hand is now. */
+  /** Where the hand is now, and how far it's raised toward the viewer. */
   private hand = [0, 0, 0]
+  private lift = 0
   time = 0
   releaseT = 0
   releaseTotal = 1
   /** Frozen: nothing moved for a while and nothing is pushing. */
   asleep = false
+  /** Time since anything last pushed the cloth (s). */
+  private quietT = 0
+  /** Untangling after a drop: checks left, time since the drop or last check, time left gliding. */
+  private checks = 0
+  private droppedT = 0
+  private untangleT = 0
+  /** Contacts found well inside the other part: now, and in the rest drape. */
+  private deep = 0
+  private restDeep = -1
   private stillT = 0
   private fastest = Infinity
 
-  // self-collision pairs, rebuilt once per frame
+  // self-collision pairs, rebuilt every 1/60 s
+  private pairsAge = Infinity
   private pairs = new Uint32Array(0)
   private pairMin = new Float32Array(0)
   private pairCount = 0
@@ -324,6 +375,19 @@ export class ClothSolver {
   private hashEntries: Int32Array
   private hashCells: Int32Array // cell xyz per particle, then its hash
   private hashPos: Float32Array // positions in hashEntries order
+
+  // stretch, ready for the inner loop: position offsets, inverse masses, 1/(Σw + compliance)
+  private edgeAt: Uint32Array
+  private edgeWA: Float32Array
+  private edgeWB: Float32Array
+  private edgeT: Float32Array
+  private edgeC: Float32Array
+  private edgeKey = [NaN, NaN, NaN]
+  private bar: [number, number][]
+  /** Distance kept from the bar, per particle (less where the drape already lies closer). */
+  private barGap: Float32Array
+  /** Below this (garment space) nothing can touch the bar. */
+  private barLow: number
 
   // sleeve–body contacts: particle, triangle (3 particles)
   private contacts: Uint32Array
@@ -351,7 +415,7 @@ export class ClothSolver {
   constructor(init: ClothInit) {
     this.n = init.particles.length / 3
     this.rest = init.draped ? new Float32Array(init.particles) : drapeRest(init.particles, init.seed)
-    this.edges = init.edges
+    this.edges = independent(init.edges, 2, this.n)
     this.thick = init.thickness
     this.pins = init.pins
     this.tris = init.triangles
@@ -390,11 +454,16 @@ export class ClothSolver {
         if (flat > draped && flat < draped * PATTERN_MAX_RATIO) this.edgeLen[k] = flat
       }
     }
+    this.edgeAt = this.edges.map((i) => i * 3)
+    this.edgeWA = new Float32Array(this.edgeLen.length).map((_, k) => this.invMass[this.edges[2 * k]])
+    this.edgeWB = new Float32Array(this.edgeLen.length).map((_, k) => this.invMass[this.edges[2 * k + 1]])
+    this.edgeT = new Float32Array(this.edgeLen.length)
+    this.edgeC = new Float32Array(this.edgeLen.length)
     let sum = 0
     for (const l of this.edgeLen) sum += l
     this.meanEdge = sum / Math.max(1, this.edgeLen.length)
 
-    this.quads = this.buildQuads()
+    this.quads = independent(this.buildQuads(), 4, this.n)
     const nq = this.quads.length / 4
     this.quadAngle = new Float32Array(nq)
     this.quadK = new Float32Array(nq * 4)
@@ -413,6 +482,13 @@ export class ClothSolver {
       const w = this.invMass
       this.quadKW.set([K[0] * w[ci], K[1] * w[di], K[2] * w[ai], K[3] * w[bi]], 4 * k)
       this.quadW[k] = w[ci] * K[0] ** 2 + w[di] * K[1] ** 2 + w[ai] * K[2] ** 2 + w[bi] * K[3] ** 2
+    }
+
+    this.bar = init.bar ?? []
+    this.barLow = Math.min(...this.bar.map(([, y]) => y)) - BAR_RADIUS
+    this.barGap = new Float32Array(this.n)
+    for (let i = 0; i < this.n; i++) {
+      if (this.bar.length && !this.isPin[i]) this.barGap[i] = Math.min(BAR_RADIUS, this.toBar(r[i * 3], r[i * 3 + 1], r[i * 3 + 2]))
     }
 
     const geo = geodesicFromPins(this.n, this.edges, this.edgeLen, this.pins)
@@ -614,6 +690,7 @@ export class ClothSolver {
     const p = this.pos
     const c = grab.id * 3
     this.hand = [p[c], p[c + 1], p[c + 2]]
+    this.lift = 0
     this.grabSet = []
     for (let i = 0; i < this.n; i++) {
       if (this.isPin[i]) continue
@@ -625,19 +702,24 @@ export class ClothSolver {
 
   /** Stretch: separate compliances for tension and compression. */
   private solveStretch(tension: number, compression: number, h2: number) {
-    const p = this.pos, w = this.invMass, list = this.edges, lengths = this.edgeLen
-    const aT = tension / h2, aC = compression / h2
+    const p = this.pos, at = this.edgeAt, lengths = this.edgeLen, T = this.edgeT, C = this.edgeC, A = this.edgeWA, B = this.edgeWB
+    if (this.edgeKey[0] !== tension || this.edgeKey[1] !== compression || this.edgeKey[2] !== h2) {
+      this.edgeKey = [tension, compression, h2]
+      for (let k = 0; k < lengths.length; k++) {
+        T[k] = 1 / (A[k] + B[k] + tension / h2)
+        C[k] = 1 / (A[k] + B[k] + compression / h2)
+      }
+    }
     for (let k = 0; k < lengths.length; k++) {
-      const a = list[2 * k], b = list[2 * k + 1]
-      const wa = w[a], wb = w[b]
-      const ax = a * 3, bx = b * 3
-      const dx = p[ax] - p[bx], dy = p[ax + 1] - p[bx + 1], dz = p[ax + 2] - p[bx + 2]
+      const a = at[2 * k], b = at[2 * k + 1]
+      const dx = p[a] - p[b], dy = p[a + 1] - p[b + 1], dz = p[a + 2] - p[b + 2]
       const d = Math.sqrt(dx * dx + dy * dy + dz * dz)
       if (d < 1e-9) continue
-      const C = d - lengths[k]
-      const s = -C / (wa + wb + (C < 0 ? aC : aT)) / d
-      p[ax] += dx * s * wa; p[ax + 1] += dy * s * wa; p[ax + 2] += dz * s * wa
-      p[bx] -= dx * s * wb; p[bx + 1] -= dy * s * wb; p[bx + 2] -= dz * s * wb
+      const L = lengths[k]
+      const s = (L / d - 1) * (d < L ? C[k] : T[k])
+      const wa = s * A[k], wb = s * B[k]
+      p[a] += dx * wa; p[a + 1] += dy * wa; p[a + 2] += dz * wa
+      p[b] -= dx * wb; p[b + 1] -= dy * wb; p[b + 2] -= dz * wb
     }
   }
 
@@ -674,19 +756,109 @@ export class ClothSolver {
   }
 
   /** Volume: front↔back pairs never collapse below a fraction of their rest separation. */
-  private solveVolume() {
-    const p = this.pos, w = this.invMass, list = this.thick
+  private solveVolume(h: number) {
+    const p = this.pos, prev = this.prev, w = this.invMass, list = this.thick, N = this.normals
     for (let k = 0; k < this.thickLen.length; k++) {
       const a = list[2 * k], b = list[2 * k + 1]
       const ax = a * 3, bx = b * 3
-      const dx = p[ax] - p[bx], dy = p[ax + 1] - p[bx + 1], dz = p[ax + 2] - p[bx + 2]
-      const d = Math.sqrt(dx * dx + dy * dy + dz * dz)
+      let dx = p[ax] - p[bx], dy = p[ax + 1] - p[bx + 1], dz = p[ax + 2] - p[bx + 2]
       const min = this.thickLen[k] * VOLUME_MIN
-      if (d >= min || d < 1e-9) continue
+      // both walls face outward, so this is negative once they've swapped sides
+      const nx = N[ax] - N[bx], ny = N[ax + 1] - N[bx + 1], nz = N[ax + 2] - N[bx + 2]
+      const side = dx * nx + dy * ny + dz * nz
+      let d = Math.sqrt(dx * dx + dy * dy + dz * dz)
+      if ((side >= 0 && d >= min) || d < 1e-9) continue
       const wa = w[a], wb = w[b]
-      const s = (min - d) / (wa + wb) / d
-      p[ax] += dx * s * wa; p[ax + 1] += dy * s * wa; p[ax + 2] += dz * s * wa
-      p[bx] -= dx * s * wb; p[bx + 1] -= dy * s * wb; p[bx + 2] -= dz * s * wb
+      let move = min - d
+      if (side < 0) {
+        // straight back through each other, slowly
+        dx = nx; dy = ny; dz = nz
+        d = Math.sqrt(nx * nx + ny * ny + nz * nz)
+        move = Math.min(min - side / d, UNFOLD_SPEED * h)
+      }
+      const s = move / (wa + wb) / d
+      dx *= s; dy *= s; dz *= s
+      p[ax] += dx * wa; p[ax + 1] += dy * wa; p[ax + 2] += dz * wa
+      p[bx] -= dx * wb; p[bx + 1] -= dy * wb; p[bx + 2] -= dz * wb
+      if (side >= 0) continue
+      // undoing an overlap must not add speed
+      prev[ax] += dx * wa; prev[ax + 1] += dy * wa; prev[ax + 2] += dz * wa
+      prev[bx] -= dx * wb; prev[bx + 1] -= dy * wb; prev[bx + 2] -= dz * wb
+    }
+  }
+
+  /** Share of the tubes' walls that lie on the wrong side of each other. */
+  private swapped(): number {
+    const p = this.pos, N = this.normals, list = this.thick
+    let bad = 0
+    for (let k = 0; k < list.length; k += 2) {
+      const a = list[k] * 3, b = list[k + 1] * 3
+      if ((p[a] - p[b]) * (N[a] - N[b]) + (p[a + 1] - p[b + 1]) * (N[a + 1] - N[b + 1]) + (p[a + 2] - p[b + 2]) * (N[a + 2] - N[b + 2]) < 0) bad++
+    }
+    return (bad * 2) / Math.max(1, list.length)
+  }
+
+  /** After a drop, let fabric that stays tangled glide back to its drape. True while it does. */
+  private untangle(grabbed: boolean, dt: number): boolean {
+    if (grabbed) {
+      this.checks = UNTANGLE_TRIES
+      this.droppedT = this.untangleT = 0
+      return false
+    }
+    if (this.untangleT <= 0) {
+      if (this.checks === 0 || (this.droppedT += dt) < UNTANGLE_AFTER) return false
+      this.droppedT = 0
+      if (this.swapped() < 0.01 && this.deep <= this.restDeep + 12) this.checks = 0
+      if (this.checks === 0) return false
+      this.checks--
+      this.untangleT = UNTANGLE_TIME
+    }
+    this.untangleT -= dt
+    const p = this.pos, q = this.scratch, k = 1 - Math.exp(-UNTANGLE_RATE * dt)
+    this.vel.fill(0) // or gravity holds it well below the drape
+    for (let i = 0; i < this.n; i++) {
+      this.toWorld(i, q, 0)
+      for (let c = 0; c < 3; c++) p[i * 3 + c] += (q[c] - p[i * 3 + c]) * k
+    }
+    return true
+  }
+
+  private nearBar = [0, 0]
+  /** Distance from a point (garment space) to the hanger bar; its nearest point → `nearBar`. */
+  private toBar(x: number, y: number, z: number): number {
+    let best = Infinity
+    for (let k = 1; k < this.bar.length; k++) {
+      const [ax, ay] = this.bar[k - 1], [bx, by] = this.bar[k]
+      const ex = bx - ax, ey = by - ay
+      const t = Math.min(1, Math.max(0, ((x - ax) * ex + (y - ay) * ey) / (ex * ex + ey * ey)))
+      const qx = ax + ex * t, qy = ay + ey * t
+      const d = (x - qx) ** 2 + (y - qy) ** 2 + z * z
+      if (d < best) { best = d; this.nearBar[0] = qx; this.nearBar[1] = qy }
+    }
+    return Math.sqrt(best)
+  }
+
+  /** The shoulders lie on the hanger bar (its push back on the hanger is ignored). */
+  private solveBar() {
+    if (!this.bar.length) return
+    const p = this.pos, R = this.R, c = this.pivot, gap = this.barGap
+    for (let i = 0; i < this.n; i++) {
+      if (gap[i] <= 0) continue
+      const j = i * 3
+      const dx = p[j] - c[0], dy = p[j + 1] - c[1], dz = p[j + 2] - c[2]
+      // into the hanger's frame (Rᵀ)
+      const z = R[2] * dx + R[5] * dy + R[8] * dz
+      if (z > BAR_RADIUS || z < -BAR_RADIUS) continue
+      const y = R[1] * dx + R[4] * dy + R[7] * dz + this.drop
+      if (y < this.barLow) continue
+      const x = R[0] * dx + R[3] * dy + R[6] * dz
+      const d = this.toBar(x, y, z)
+      if (d >= gap[i] || d < 1e-6) continue
+      const s = (gap[i] - d) / d
+      const ux = (x - this.nearBar[0]) * s, uy = (y - this.nearBar[1]) * s, uz = z * s
+      p[j] += R[0] * ux + R[1] * uy + R[2] * uz
+      p[j + 1] += R[3] * ux + R[4] * uy + R[5] * uz
+      p[j + 2] += R[6] * ux + R[7] * uy + R[8] * uz
     }
   }
 
@@ -792,12 +964,12 @@ export class ClothSolver {
   }
 
   /** The pointer moves on a flat plane: how far toward the viewer the hand must go to stay in
-   *  front of the other parts of the garment instead of dragging a sleeve through them. */
+   *  front of the rest of the garment instead of dragging a sleeve or the hem through it. */
   private handLift(x: number, y: number, z: number, g: NonNullable<ClothInput['grab']>, gap: number): number {
     const p = this.pos
     let lift = 0
     for (let i = 0; i < this.n; i++) {
-      if (!this.apart(i, g.id)) continue
+      if (this.near(i, g.id)) continue
       const dx = p[i * 3] - x, dy = p[i * 3 + 1] - y, dz = p[i * 3 + 2] - z
       const toward = dx * g.nx + dy * g.ny + dz * g.nz
       if (toward + gap > lift && dx * dx + dy * dy + dz * dz - toward * toward < HAND_RADIUS * HAND_RADIUS) lift = toward + gap
@@ -807,14 +979,18 @@ export class ClothSolver {
 
   /** A sleeve and the body (or the other sleeve), not two walls of the same tube. */
   private apart(i: number, j: number): boolean {
-    if (this.part[i] === this.part[j]) return false
+    return this.part[i] !== this.part[j] && !this.near(i, j)
+  }
+
+  /** Close together on the sewing pattern (front and back walls share it). */
+  private near(i: number, j: number): boolean {
     const q = this.pattern
-    return Math.hypot(q[i * 2] - q[j * 2], q[i * 2 + 1] - q[j * 2 + 1]) > SAME_TUBE
+    return Math.hypot(q[i * 2] - q[j * 2], q[i * 2 + 1] - q[j * 2 + 1]) <= SAME_TUBE
   }
 
   /** Nearest body triangle per sleeve particle, and nearest sleeve triangle per body particle. */
   private findSleeveContacts(gap: number) {
-    this.contactCount = 0
+    this.contactCount = this.deep = 0
     if (!this.sleeves.length) return
     const p = this.pos, n = this.n, t = this.tris, N = this.normals
     N.fill(0)
@@ -860,6 +1036,7 @@ export class ClothSolver {
       }
     }
     for (let i = 0; i < n; i++) if (near[i] >= 0 && !this.isPin[i]) this.addContact(i, near[i], gap)
+    if (this.restDeep < 0) this.restDeep = this.deep
   }
 
   /** Contact of particle i with the triangle around particle j that it's closest to. */
@@ -877,7 +1054,10 @@ export class ClothSolver {
     if (best < 0 || (facing > 0 && (this.part[i] === 0 || dist > 0))) return
     // already well inside (some rest drapes are): sleeve and body would each push the other
     // the wrong way and tangle, so only its edge, where it still touches, works it loose
-    if (dist < -gap / 2) return
+    if (dist < -gap / 2) {
+      this.deep++
+      return
+    }
     const o4 = this.contactCount++ * 4, c = this.contacts
     c[o4] = i; c[o4 + 1] = t[best]; c[o4 + 2] = t[best + 1]; c[o4 + 3] = t[best + 2]
   }
@@ -1082,9 +1262,15 @@ export class ClothSolver {
     const gap = cfg.selfCollision * this.meanEdge
     let gx = 0, gy = 0, gz = 0
     if (input.grab) {
-      const g = input.grab
-      const lift = gap > 0 ? this.handLift(g.x, g.y, g.z, g, gap) : 0
-      gx = g.x + g.nx * lift; gy = g.y + g.ny * lift; gz = g.z + g.nz * lift
+      // the hand follows the pointer first, then rises over what's in front of it where it
+      // really is: the other way round, a quick drag cuts the corner through the body
+      const g = input.grab, o = this.hand, reach = HAND_SPEED * frameDt
+      const far = Math.hypot(g.x - o[0], g.y - o[1], g.z - o[2])
+      const k = Math.min(1, reach / Math.max(far, 1e-9))
+      o[0] += (g.x - o[0]) * k; o[1] += (g.y - o[1]) * k; o[2] += (g.z - o[2]) * k
+      const lift = gap > 0 ? this.handLift(o[0], o[1], o[2], g, gap) : 0
+      this.lift += Math.max(-reach, Math.min(reach, lift - this.lift))
+      gx = o[0] + g.nx * this.lift; gy = o[1] + g.ny * this.lift; gz = o[2] + g.nz * this.lift
       const r = this.scratch
       this.toWorld(this.grabId, r, 0)
       const dx = gx - r[0], dy = gy - r[1], dz = gz - r[2]
@@ -1093,20 +1279,25 @@ export class ClothSolver {
         const s = cfg.grabMaxPull / d
         gx = r[0] + dx * s; gy = r[1] + dy * s; gz = r[2] + dz * s
       }
-      const o = this.hand
-      const far = Math.hypot(gx - o[0], gy - o[1], gz - o[2])
-      const k = Math.min(1, (HAND_SPEED * frameDt) / Math.max(far, 1e-9))
-      gx = o[0] += (gx - o[0]) * k; gy = o[1] += (gy - o[1]) * k; gz = o[2] += (gz - o[2]) * k
     }
-    this.buildPairs(gap)
+    const gliding = this.untangle(!!input.grab, frameDt)
+    // the search radius leaves room for 1/60 s of motion
+    this.pairsAge += frameDt
+    if (!gliding && this.pairsAge > 0.016) {
+      this.buildPairs(gap)
+      this.pairsAge = 0
+    }
     // velocity-level damping is safe to apply once per frame
     const settle = this.releaseT > 0 ? cfg.releaseDamping * (this.releaseT / this.releaseTotal) : 0
     this.releaseT = Math.max(0, this.releaseT - frameDt)
     // while carried (put-back) the fabric is held calm too, so it lands hanging still
     const rate = cfg.damping + settle + (calm ? CARRY_DAMPING : 0)
     this.dampDeformation(1 - Math.exp(-rate * frameDt))
-    if (!pushed && this.fastest < EASE_SPEED) {
-      const k = Math.exp(-EASE_RATE * frameDt)
+    this.quietT = pushed ? 0 : this.quietT + frameDt
+    const quiet = QUIET_RATE * Math.min(1, Math.max(0, this.quietT / QUIET_TIME - 1))
+    const ease = Math.max(quiet, !pushed && this.fastest < EASE_SPEED ? EASE_RATE : 0)
+    if (ease > 0) {
+      const k = Math.exp(-ease * frameDt)
       for (let i = 0; i < v.length; i++) v[i] *= k
     }
     let fastest2 = 0
@@ -1145,14 +1336,15 @@ export class ClothSolver {
 
       this.solveStretch(cfg.stretchCompliance, cfg.compressionCompliance, h2)
       this.solveBending(cfg.bendCompliance, cfg.bendRestKeep, h2)
-      this.solveVolume()
+      if (!gliding) this.solveVolume(h)
       if (input.grab) this.solveGrab(gx, gy, gz, cfg.grabCompliance, h2)
-      this.solveCollisions()
-      if (gap > 0) {
+      if (!gliding) this.solveCollisions()
+      if (gap > 0 && !gliding) {
         if (s % SLEEVE_EVERY === 0) this.findSleeveContacts(gap)
         this.solveSleeveContacts(gap, h)
       }
       this.solveAttachments()
+      this.solveBar()
       this.projectHanger(h, calm)
 
       const inv = 1 / h
@@ -1176,7 +1368,7 @@ export class ClothSolver {
 
     this.fastest = Math.sqrt(fastest2)
     // sleep once everything has been still for a while and nothing is pushing
-    if (!pushed && fastest2 < SLEEP_SPEED * SLEEP_SPEED) {
+    if (!pushed && this.checks === 0 && this.untangleT <= 0 && (fastest2 < SLEEP_SPEED * SLEEP_SPEED || this.quietT > QUIET_MAX)) {
       this.stillT += frameDt
       if (this.stillT >= SLEEP_TIME) {
         this.asleep = true

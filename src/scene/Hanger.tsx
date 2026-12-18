@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef } from 'react'
 import { useFrame } from '@react-three/fiber'
 import * as THREE from 'three'
-import { JERSEY_DROP } from './rackLayout'
+import { HANGER_BAR, JERSEY_DROP } from './rackLayout'
 
 // The bar sits inside the jersey and is only ever seen through the neck opening, where
 // the fabric keeps most light off it: a dim, matte wood instead of the lit, glossy one.
@@ -34,15 +34,7 @@ let shared: { bar: THREE.BufferGeometry; hook: THREE.BufferGeometry; rod: THREE.
 function hangerGeometry() {
   if (shared) return shared
   {
-    const y = -JERSEY_DROP
-    // sits ~3 cm inside the shoulders so it never pokes through the fabric
-    const barCurve = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(-0.19, y - 0.066, 0),
-      new THREE.Vector3(-0.1, y - 0.045, 0),
-      new THREE.Vector3(0, y - 0.034, 0),
-      new THREE.Vector3(0.1, y - 0.045, 0),
-      new THREE.Vector3(0.19, y - 0.066, 0),
-    ])
+    const barCurve = new THREE.CatmullRomCurve3(HANGER_BAR.map(([x, y]) => new THREE.Vector3(x, y - JERSEY_DROP, 0)))
     const bar = new THREE.TubeGeometry(barCurve, 40, 0.011, 10, false)
     bar.scale(1, 1, 0.45)
     // A hanger hook round the rail (radius 0.016, along x): the rod comes up under the

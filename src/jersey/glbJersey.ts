@@ -13,7 +13,8 @@ import { surfaceFrame } from './skin'
  *                                   Morph targets (optional): the rack's drape variants
  *                                   (tools/blender/variants.py), relative.
  *   JerseyCage / JerseyCageLow      welded simulation tubes on the same drape.
- *                                   _PIN 1 where the cloth rests on the hanger.
+ *                                   _PIN 1 where the cloth rests on the hanger (only the
+ *                                   shoulder seam of it is held; the rest lies on the bar).
  * Each render mesh is bound to a cage (cage triangle + barycentrics + normal offset) and
  * reconstructed from the particles after every solver step.
  */
@@ -126,7 +127,10 @@ function buildCage(g: THREE.BufferGeometry): Cage {
   }
 
   const pins: number[] = []
-  for (let i = 0; i < n; i++) if (pin[i] > 0.5) pins.push(i)
+  // the export marks the whole band lying on the yoke; only its seam line (no front/back twin)
+  // is held, or the shoulders and upper chest are welded to the hanger and can't give
+  const twins = new Set(thickness)
+  for (let i = 0; i < n; i++) if (pin[i] > 0.5 && !twins.has(i)) pins.push(i)
 
   return {
     particles,

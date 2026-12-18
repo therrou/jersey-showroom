@@ -37,7 +37,9 @@ defaults live in `src/config/physics.ts`.
   grab, the pointer wind or a move. Stretch stiff in
   tension / soft in compression (resting on the flat pattern), quadratic bending
   resting near flat (seams keep their crease), spatial-hash self-collision, sleeves kept
-  outside the body by particle-triangle contact, long-range
+  outside the body by particle-triangle contact, anything still tangled after a drop glides
+  back to its drape, shoulders held at the seam and resting on
+  the hanger bar, long-range
   attachments to the pins, deformation-only damping, per-triangle aerodynamic drag. The
   hanger is a rigid body on a ball-joint hook (pins shape-matched about the hook each
   substep), so the swing comes from the cloth's mass; the pivot glide and the yaw are
